@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { loadPackageStaged, worldPositionFromMeta } from "depthbake-runtime";
+import { isBoundaryResolved, loadPackageStaged, worldPositionFromMeta } from "depthbake-runtime";
 import type {
   PackageComponent,
   PartialDepthbakePackage,
@@ -16,6 +16,7 @@ export {
   computeSkyMask,
   computeEdgeMask,
   computeNormals,
+  isBoundaryResolved,
 } from "depthbake-runtime";
 export type {
   DepthbakeMeta,
@@ -53,6 +54,11 @@ export interface DepthbakeUniforms {
   uFar: { value: number };
   /** meta.sky.threshold。これ未満の視差を空とみなす */
   uSky: { value: number };
+  /**
+   * GLSL_SNIPPETS.boundaryCut の許容食い違い(正規化視差)。
+   * 境界確定していないパッケージでは 0 未満になり、カットを無効化する目印になる。
+   */
+  uCut: { value: number };
   /** 写真のアスペクト比 */
   uAspect: { value: number };
 }
@@ -147,6 +153,9 @@ function createAsset(
     uTanF: { value: Math.tan((meta.camera.fovDeg * Math.PI) / 360) },
     uFar: { value: meta.camera.farRange },
     uSky: { value: meta.sky.threshold },
+    // 暫定値: 帯内に残る量子化誤差(1/255)より十分大きく、実際の不連続より十分小さい値。
+    // 見え方の好みで詰める余地がある (spec §6.5)。
+    uCut: { value: isBoundaryResolved(meta) ? 0.02 : -1 },
     uAspect: { value: aspect },
   };
 
@@ -282,6 +291,68 @@ export class DepthbakeLoader extends THREE.Loader<DepthbakeAsset> {
   }
 }
 
+export interface RenderLoopOptions {
+  /**
+   * 画面外判定に使う要素。通常は renderer.domElement。
+   * 交差していない間はループを止め、GPU/CPUを解放する。
+   */
+  element: Element;
+  /** 1フレームの描画。nowMs は requestAnimationFrame の引数そのまま */
+  render: (nowMs: number) => void;
+  /**
+   * 画面外で停止するか。既定 true。
+   * 画面外でも回し続けたい用途(オフスクリーン合成など)だけ false にする。
+   */
+  pauseWhenHidden?: boolean;
+}
+
+/**
+ * requestAnimationFrame ループを、画面外では止まる形で回す。
+ *
+ * ヒーロー用途の作品は「ページ下部までスクロールしても回り続けるWebGL」に
+ * なりがちで、これはバッテリーと発熱にそのまま出る。IntersectionObserver で
+ * 交差が切れた時点でrAFを解除し、戻ってきたら再開する。
+ * 再開時に nowMs が飛ぶので、dt を使う側は必ず上限でクランプすること。
+ *
+ * 返る関数を呼ぶとループと監視の両方を解除する。
+ */
+export function startRenderLoop(options: RenderLoopOptions): () => void {
+  let raf = 0;
+  let running = false;
+
+  const frame = (nowMs: number) => {
+    raf = requestAnimationFrame(frame);
+    options.render(nowMs);
+  };
+  const start = () => {
+    if (running) return;
+    running = true;
+    raf = requestAnimationFrame(frame);
+  };
+  const stop = () => {
+    if (!running) return;
+    running = false;
+    cancelAnimationFrame(raf);
+  };
+
+  if (options.pauseWhenHidden === false || typeof IntersectionObserver === "undefined") {
+    start();
+    return stop;
+  }
+
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) start();
+      else stop();
+    }
+  });
+  observer.observe(options.element);
+  return () => {
+    observer.disconnect();
+    stop();
+  };
+}
+
 /**
  * cover 表示のための tan(fov/2) を求める。画面が写真より横長なら横FOVを、
  * 縦長なら縦FOVを写真に合わせて切り出す (CSS の object-fit: cover 相当)。
@@ -317,6 +388,17 @@ export interface DepthbakeCameraOptions {
   pivotQuantile?: number;
   near?: number;
   far?: number;
+  /**
+   * meta.safeExcursion によるカメラ可動域のクランプ。既定 true。
+   * false にすると宣言を超えて動かせるが、その範囲の破綻は保証外になる。
+   */
+  clampExcursion?: boolean;
+}
+
+/** アセットが宣言する可動域。宣言の無いパッケージは無制限として扱う */
+export interface SafeExcursion {
+  maxTranslate: number;
+  maxRotateDeg: number;
 }
 
 /**
@@ -333,6 +415,15 @@ export interface DepthbakeCameraOptions {
 export class DepthbakeCamera extends THREE.PerspectiveCamera {
   /** 追いズーム。変更後は setSize() を呼び直すこと */
   frameZoom: number;
+
+  /**
+   * アセットが宣言する可動域。境界確定を通していないパッケージでは無制限。
+   * 「どこまで動かせるかがアセット自身に書いてある」ことがこの機構の要点で、
+   * 手作業のパララックス実装には無い性質。
+   */
+  readonly safeExcursion: SafeExcursion;
+  /** 可動域のクランプを行うか。false は明示的なオプトアウト(破綻は保証外) */
+  clampExcursion: boolean;
   readonly asset: DepthbakeAsset;
 
   private baseTanHalf: number;
@@ -347,6 +438,32 @@ export class DepthbakeCamera extends THREE.PerspectiveCamera {
     this.pivotQuantile = options.pivotQuantile ?? 0.1;
     this.baseTanHalf = Math.tan((asset.meta.camera.fovDeg * Math.PI) / 360);
     this.photoAspect = asset.aspect;
+    this.clampExcursion = options.clampExcursion ?? true;
+    this.safeExcursion = asset.meta.safeExcursion ?? { maxTranslate: Infinity, maxRotateDeg: 180 };
+  }
+
+  /**
+   * 原点からの変位としてカメラ位置を設定する。clampExcursion が有効なら
+   * meta.safeExcursion.maxTranslate の球内へ丸める(方向は保つ)。
+   *
+   * ```ts
+   * camera.setExcursion(pointerX * 0.1 * camera.pivotZ, pointerY * 0.055 * camera.pivotZ);
+   * camera.lookAt(0, 0, -camera.pivotZ);
+   * ```
+   */
+  setExcursion(x: number, y: number, z = 0): this {
+    const length = Math.hypot(x, y, z);
+    const limit = this.safeExcursion.maxTranslate;
+    const scale = this.clampExcursion && length > limit && length > 0 ? limit / length : 1;
+    this.position.set(x * scale, y * scale, z * scale);
+    return this;
+  }
+
+  /** 注視深度まわりの旋回角(度)を宣言された可動域へ丸める */
+  clampOrbitDeg(deg: number): number {
+    if (!this.clampExcursion) return deg;
+    const limit = this.safeExcursion.maxRotateDeg;
+    return Math.min(Math.max(deg, -limit), limit);
   }
 
   /** ビューポートサイズに合わせて cover 表示になるよう FOV とアスペクトを更新する */

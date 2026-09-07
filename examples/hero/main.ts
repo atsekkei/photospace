@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { DepthbakeLoader, DepthbakeCamera, GLSL_SNIPPETS } from "depthbake-three";
+import { DepthbakeLoader, DepthbakeCamera, GLSL_SNIPPETS, startRenderLoop } from "depthbake-three";
 
 /**
  * examples/hero — コピペ用の最小テンプレート。
@@ -96,6 +96,7 @@ async function main(): Promise<void> {
   const smoothed = { x: 0, y: 0, pointerWeight: 0 };
   let prevMs = performance.now();
   function animate(nowMs: number): void {
+    // 画面外から戻った直後は nowMs が大きく飛ぶ。上限クランプが効いている前提
     const dt = Math.min(0.05, (nowMs - prevMs) / 1000);
     prevMs = nowMs;
 
@@ -114,13 +115,14 @@ async function main(): Promise<void> {
     smoothed.x += (targetX - smoothed.x) * k;
     smoothed.y += (targetY - smoothed.y) * k;
 
-    camera.position.set(smoothed.x * PARALLAX_X * camera.pivotZ, smoothed.y * PARALLAX_Y * camera.pivotZ, 0);
+    // setExcursion は meta.safeExcursion があればその球内へ丸める。
+    // 宣言の無いパッケージでは position.set と同じ振る舞い
+    camera.setExcursion(smoothed.x * PARALLAX_X * camera.pivotZ, smoothed.y * PARALLAX_Y * camera.pivotZ);
     camera.lookAt(0, 0, -camera.pivotZ);
 
     renderer.render(scene, camera);
-    requestAnimationFrame(animate);
   }
-  requestAnimationFrame(animate);
+  startRenderLoop({ element: renderer.domElement, render: animate });
 }
 
 /** 無操作時の8の字より単純な、控えめな楕円軌道 */

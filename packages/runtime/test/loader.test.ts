@@ -4,6 +4,7 @@ import {
   computeEdgeMask,
   computeNormals,
   computeSkyMask,
+  isBoundaryResolved,
   packageMapFiles,
   photoFileCandidates,
   type DepthbakeMeta,
@@ -110,4 +111,39 @@ test("computeNormals points toward the camera (+z) on a flat depth field", () =>
   assert.ok(Math.abs(nx[center]) < 0.2);
   assert.ok(Math.abs(ny[center]) < 0.2);
   assert.ok(nz[center] > 0.9);
+});
+
+test("isBoundaryResolved is false for v1 and for v2 packages without a boundary field", () => {
+  assert.equal(isBoundaryResolved(meta()), false);
+  assert.equal(isBoundaryResolved(metaV2()), false);
+  assert.equal(
+    isBoundaryResolved(
+      metaV2({
+        boundary: {
+          resolved: false,
+          bandWidthPx: 6,
+          backgroundExtendPx: 6,
+          method: "guided-filter",
+          alpha: { file: "mask.png", channel: "b", semantics: "boundary-coverage" },
+        },
+      }),
+    ),
+    false,
+  );
+});
+
+test("isBoundaryResolved is true once the package declares it", () => {
+  const resolved = metaV2({
+    mask: { file: "mask.png" },
+    boundary: {
+      resolved: true,
+      bandWidthPx: 6,
+      backgroundExtendPx: 6,
+      method: "guided-filter",
+      alpha: { file: "mask.png", channel: "b", semantics: "boundary-coverage" },
+    },
+  });
+  assert.equal(isBoundaryResolved(resolved), true);
+  // 境界確定は既存のマップ宣言の読み方を変えない
+  assert.deepEqual(packageMapFiles(resolved), { mask: "mask.png", normal: undefined });
 });
