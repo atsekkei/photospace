@@ -18,10 +18,33 @@ interface DepthbakeMetaShared {
     space: "disparity";
     orientation: "near=1";
     normalization: { min: number; max: number };
+    /** 省略時は "relative"。"metric" のパッケージ同士は深度スケールが共通 */
+    kind?: "relative" | "metric";
+    unit?: "m";
+  };
+  /**
+   * 境界確定済みのパッケージにのみ存在する。resolved が true のとき、
+   * mask.png の B チャンネルが境界カバレッジ(boundaryAlpha)になる。
+   * 欠落または false のパッケージは従来どおり描画してよい。
+   */
+  boundary?: {
+    resolved: boolean;
+    bandWidthPx: number;
+    backgroundExtendPx: number;
+    method: string;
+    alpha: { file: string; channel: "b"; semantics: "boundary-coverage" };
+  };
+  /**
+   * 破綻(ディスオクルージョンの露出)が起きないカメラ可動域。
+   * アセット自身が宣言する仕様であり、制約の告白ではない。
+   */
+  safeExcursion?: {
+    maxTranslate: number;
+    maxRotateDeg: number;
   };
   camera: { fovDeg: number; farRange: number };
   sky: { threshold: number };
-  model: { name: string; revision: string };
+  model: { name: string; revision: string; nativeResolution?: number };
   bakedAt: string;
   sourceHash: string;
 }
@@ -254,6 +277,11 @@ export interface PartialDepthbakePackage {
   readonly skyMask?: Float32Array;
   /** 0..1 (1=非エッジ、現行ビューワのedge変数と同じ極性)。mask.png同梱時のみ。遅延評価 */
   readonly edgeMask?: Float32Array;
+  /**
+   * 境界カバレッジ 0..1 (1=帯外の確定画素)。meta.boundary.resolved が true の
+   * パッケージでのみ意味を持ち、それ以外では undefined。遅延評価。
+   */
+  readonly boundaryAlpha?: Float32Array;
   /** normal.png同梱時のみ(v1パッケージは常に同梱)。遅延評価 */
   readonly normal?: { nx: Float32Array; ny: Float32Array; nz: Float32Array };
 }
@@ -342,16 +370,26 @@ async function fetchPhotoBitmap(
   throw new Error(`写真をデコードできませんでした (${failures.join(", ")})`);
 }
 
-/** mask.pngのRGBAラスタをsky(R)/edge(G)のFloat32ペアへ復元する */
-function unpackMask(rgba: Uint8ClampedArray): { sky: Float32Array; edge: Float32Array } {
+/**
+ * mask.pngのRGBAラスタをsky(R)/edge(G)/境界カバレッジ(B)のFloat32へ復元する。
+ * 境界確定していないパッケージのBは0で、boundaryAlphaは使われない。
+ */
+function unpackMask(rgba: Uint8ClampedArray): { sky: Float32Array; edge: Float32Array; boundary: Float32Array } {
   const count = rgba.length / 4;
   const sky = new Float32Array(count);
   const edge = new Float32Array(count);
+  const boundary = new Float32Array(count);
   for (let i = 0; i < count; i++) {
     sky[i] = rgba[i * 4] / 255;
     edge[i] = rgba[i * 4 + 1] / 255;
+    boundary[i] = rgba[i * 4 + 2] / 255;
   }
-  return { sky, edge };
+  return { sky, edge, boundary };
+}
+
+/** 境界確定済みのパッケージか。false のときは boundaryAlpha を読んではいけない */
+export function isBoundaryResolved(meta: DepthbakeMeta): boolean {
+  return meta.boundary?.resolved === true;
 }
 
 /** normal.pngのRGBAラスタを-1..1の法線成分へ復元する */
@@ -405,7 +443,7 @@ function buildPackage(
   // Float32復元は初回アクセス時に行い、以降はキャッシュを返す。
   // Bitmapをテクスチャへ直接アップロードするだけの利用者はこのコストを払わない。
   let depthCache: Float32Array | undefined;
-  let maskCache: { sky: Float32Array; edge: Float32Array } | undefined;
+  let maskCache: { sky: Float32Array; edge: Float32Array; boundary: Float32Array } | undefined;
   let normalCache: { nx: Float32Array; ny: Float32Array; nz: Float32Array } | undefined;
 
   const pkg: PartialDepthbakePackage = {
@@ -427,6 +465,10 @@ function buildPackage(
     get edgeMask() {
       if (!maskBitmap) return undefined;
       return (maskCache ??= unpackMask(rasterizeBitmap(maskBitmap))).edge;
+    },
+    get boundaryAlpha() {
+      if (!maskBitmap || !isBoundaryResolved(meta)) return undefined;
+      return (maskCache ??= unpackMask(rasterizeBitmap(maskBitmap))).boundary;
     },
     get normal() {
       if (!normalBitmap) return undefined;
@@ -521,6 +563,34 @@ float dsp8(sampler2D uDep, vec2 uDRes, vec2 uv){
   float d=dsp8t(uDep,clamp(i0+ivec2(1,1),ivec2(0),mx));
   return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
 }`.trim(),
+  /**
+   * 境界確定済みパッケージ用の幾何カット。前景と背景をつなぐ「引き伸ばされた面」を捨てる。
+   *
+   * 判定は「頂点で使った視差(varying)と、同じuvの最近傍テクセルの視差が食い違うか」。
+   * 境界確定を通したdepth.pngには帯内に中間値が無いので、中間値を持つのは
+   * 不連続をまたぐ三角形の内側だけになる — つまり食い違い自体が「面をまたいでいる」証拠。
+   * バイリニアではなく最近傍(dsp8t)で読むのが要点で、補間して読むと面の上でも
+   * 中間値が返り、判定が成立しない。
+   *
+   * uCut は許容する食い違い(視差)。meta.json の depth.normalization レンジに対する
+   * 相対量ではなく正規化視差そのままの値で、0.02 前後が目安。
+   * meta.boundary.resolved が false のパッケージでは使わないこと(常時カットされる)。
+   *
+   * 開いた穴は埋まらない。露出しない範囲は meta.safeExcursion が宣言する。
+   */
+  boundaryCut: `
+bool bcut(sampler2D uDep, vec2 uDRes, vec2 uv, float vDisp, float uCut){
+  ivec2 mx=ivec2(uDRes)-1;
+  ivec2 p=clamp(ivec2(vec2(uv.x,1.0-uv.y)*uDRes),ivec2(0),mx);
+  return abs(vDisp-dsp8t(uDep,p))<=uCut;
+}`.trim(),
+  /**
+   * mask.png の B チャンネルに入った境界カバレッジ。1=帯外の確定画素。
+   * 幾何カット(bcut)の代わりに境界を柔らげたい場合(案A)や、カットの縁を
+   * わずかにフェードさせたい場合に出力アルファへ掛ける。
+   */
+  boundaryCoverage: `
+float bcov(sampler2D uMsk, vec2 uv){ return texture(uMsk, uv).b; }`.trim(),
   /**
    * ワールド座標(wpos)からスクリーン空間微分で法線を導出する(フラグメントシェーダー専用)。
    * normal.pngの焼き込みが不要なケースの代替。computeNormalsのシェーダー版に相当。

@@ -9,6 +9,34 @@ export {
   type DepthEstimationResult,
   type ProgressEvent,
 } from "./depth.ts";
+export {
+  createTransformersEstimator,
+  loadDefaultEstimator,
+  type DepthEstimator,
+  type DepthResult,
+  type DepthKind,
+  type ImageSource,
+} from "./estimator.ts";
+export {
+  resolveBoundaries,
+  detectDiscontinuities,
+  dilate,
+  maskedGuidedFilter,
+  computeSafeExcursion,
+  type BoundaryOptions,
+  type BoundaryResult,
+  type BoundaryMethod,
+  type SafeExcursion,
+} from "./boundary.ts";
+export {
+  measureBoundaryOffset,
+  measureStretch,
+  type BoundaryOffsetOptions,
+  type BoundaryOffsetResult,
+  type StretchOptions,
+  type StretchResult,
+} from "./metrics.ts";
+export { warpPhoto, type WarpOptions, type WarpResult } from "./warp.ts";
 export { normalizeDisparity, type NormalizeResult } from "./normalize.ts";
 export {
   rgbaToGrayF32,

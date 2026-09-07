@@ -3,7 +3,7 @@ import { Viewer } from "./viewer/gl.ts";
 import { bindDropzone } from "./ui/dropzone.ts";
 import { bindButtonGroup, bindSlider } from "./ui/controls.ts";
 import { downloadPackage, rasterizeToCanvas } from "./ui/exports.ts";
-import { loadDepthModel, estimateDepth, type DepthModel, normalizeDisparity, DEFAULT_CONFIG, type PhotoFormat, type DepthbakeConfig, type RasterF32 } from "depthbake-core";
+import { loadDefaultEstimator, type DepthEstimator, normalizeDisparity, DEFAULT_CONFIG, type PhotoFormat, type DepthbakeConfig, type RasterF32 } from "depthbake-core";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const cv = $<HTMLCanvasElement>("cv");
@@ -32,7 +32,7 @@ interface LoadedPhoto {
 }
 
 let viewer: Viewer | null = null;
-let depther: DepthModel | null = null;
+let depther: DepthEstimator | null = null;
 let ready = false;
 let currentPhoto: LoadedPhoto | null = null;
 
@@ -53,12 +53,12 @@ bindDropzone(drop, fileInput, loadImage);
 // 空状態に戻さず直接ファイル選択を開く。差し替えは1クリックで済む
 $<HTMLButtonElement>("rst").onclick = () => fileInput.click();
 
-async function getModel(): Promise<DepthModel> {
+async function getModel(): Promise<DepthEstimator> {
   if (depther) return depther;
   statusEl.textContent = "Loading model…";
   barIn.style.transform = "scaleX(0)";
   bar.style.display = "block";
-  depther = await loadDepthModel({
+  depther = await loadDefaultEstimator({
     onProgress: (p) => {
       if (p.status === "progress" && p.total) {
         const progress = Math.round(p.progress ?? 0);
@@ -92,9 +92,9 @@ async function loadImage(file: File): Promise<void> {
     return;
   }
 
-  let model: DepthModel;
+  let estimator: DepthEstimator;
   try {
-    model = await getModel();
+    estimator = await getModel();
   } catch (e) {
     fail("Failed to load the model. Check your network connection and use a WebGPU/WASM-capable browser. " + (e as Error).message);
     return;
@@ -104,12 +104,12 @@ async function loadImage(file: File): Promise<void> {
   await new Promise((r) => setTimeout(r, 30));
   let result;
   try {
-    result = await estimateDepth(model, url);
+    result = await estimator.estimate(url);
   } catch (e) {
     fail("Depth estimation failed: " + (e as Error).message);
     return;
   }
-  const { data, min, max } = normalizeDisparity(result.raw);
+  const { data, min, max } = normalizeDisparity(result.data);
 
   const rgba = rasterizeToCanvas(img, img.naturalWidth, img.naturalHeight)
     .getContext("2d")!
@@ -175,6 +175,10 @@ packageForm.addEventListener("submit", async (event) => {
       mask: $<HTMLInputElement>("mapMask").checked,
       normal: $<HTMLInputElement>("mapNormal").checked,
     },
+    boundary: {
+      ...DEFAULT_CONFIG.boundary,
+      enabled: $<HTMLInputElement>("mapBoundary").checked,
+    },
     photo: {
       ...DEFAULT_CONFIG.photo,
       maxSize: $<HTMLInputElement>("photoMaxSize").valueAsNumber,
@@ -201,6 +205,7 @@ packageForm.addEventListener("submit", async (event) => {
       lowResDisparity: photo.lowResDisparity,
       normalization: photo.normalization,
       config,
+      estimator: depther ?? undefined,
     });
     statusEl.textContent = `Downloaded ${(summary.zipBytes / 1_000_000).toFixed(1)} MB · maps ${(summary.mapBytes / 1_000_000).toFixed(1)} MB at ${summary.mapWidth}×${summary.mapHeight}`;
   } catch (e) {

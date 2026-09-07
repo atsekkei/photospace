@@ -3,8 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { glob } from "glob";
 import {
   bakeFromDisparity,
-  loadDepthModel,
-  estimateDepth,
+  loadDefaultEstimator,
   normalizeDisparity,
   DEFAULT_CONFIG,
   MODEL_DTYPES,
@@ -13,7 +12,7 @@ import {
   type DepthbakeConfig,
   type PhotoFormat,
   type ModelDtype,
-  type DepthModel,
+  type DepthEstimator,
   type BakedPackage,
   type SourcePhoto,
 } from "depthbake-core";
@@ -31,9 +30,10 @@ const IMAGE_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "avif", "tiff"];
 export interface BakeCommandOptions {
   config?: string;
   out: string;
-  /** config値に対する上書き有効化(--mask / --normal フラグ) */
+  /** config値に対する上書き有効化(--mask / --normal / --boundary フラグ) */
   mask?: boolean;
   normal?: boolean;
+  boundary?: boolean;
   force?: boolean;
   dryRun?: boolean;
   json?: boolean;
@@ -43,6 +43,7 @@ export interface BakeCommandOptions {
 export interface ConfigOverrides {
   mask?: boolean;
   normal?: boolean;
+  boundary?: boolean;
 }
 
 type ConfigRecord = Record<string, unknown>;
@@ -109,7 +110,7 @@ function validateOptionalBoolean(section: ConfigRecord | undefined, pathName: st
 
 export function validateConfigSchema(raw: unknown): asserts raw is Partial<DepthbakeConfig> {
   if (!isConfigRecord(raw)) configError("config", raw, "オブジェクトで指定してください");
-  assertKnownKeys(raw, "", ["version", "camera", "sky", "depth", "model", "maps", "photo"]);
+  assertKnownKeys(raw, "", ["version", "camera", "sky", "depth", "model", "maps", "boundary", "photo"]);
 
   if (raw.version !== undefined && raw.version !== 1) {
     configError("version", raw.version, "1を指定してください");
@@ -135,6 +136,13 @@ export function validateConfigSchema(raw: unknown): asserts raw is Partial<Depth
   validateOptionalNumber(maps, "maps.pngCompressionLevel", 0, 9, { integer: true });
   validateOptionalBoolean(maps, "maps.mask");
   validateOptionalBoolean(maps, "maps.normal");
+
+  const boundary = optionalSection(raw, "boundary", ["enabled", "bandWidthPx", "gradientThreshold", "backgroundExtendPx"]);
+  validateOptionalBoolean(boundary, "boundary.enabled");
+  // 0 は「マップ長辺から自動算出」の意味
+  validateOptionalNumber(boundary, "boundary.bandWidthPx", 0, 64, { integer: true });
+  validateOptionalNumber(boundary, "boundary.backgroundExtendPx", 0, 64, { integer: true });
+  validateOptionalNumber(boundary, "boundary.gradientThreshold", 0, 1, { exclusiveMin: true });
 
   const photo = optionalSection(raw, "photo", ["maxSize", "formats", "avifQuality", "webpQuality", "jpegQuality"]);
   validateOptionalNumber(photo, "photo.maxSize", 64, 16384, { integer: true });
@@ -170,6 +178,11 @@ export async function loadConfig(configPath?: string, overrides: ConfigOverrides
       ...raw.maps,
       ...(overrides.mask !== undefined ? { mask: overrides.mask } : {}),
       ...(overrides.normal !== undefined ? { normal: overrides.normal } : {}),
+    },
+    boundary: {
+      ...DEFAULT_CONFIG.boundary,
+      ...raw.boundary,
+      ...(overrides.boundary !== undefined ? { enabled: overrides.boundary } : {}),
     },
     photo: { ...DEFAULT_CONFIG.photo, ...raw.photo, formats },
   };
@@ -278,13 +291,13 @@ async function prepareInput(input: ResolvedInput, config: DepthbakeConfig, force
  * sourceHashは計算済みの値を渡し、再試行時に写真バイト列のSHA-256を再計算しない。
  */
 async function bakeWithSizeLimit(
-  model: DepthModel,
+  estimator: DepthEstimator,
   photo: SourcePhoto,
   config: DepthbakeConfig,
   sourceHash: string,
 ): Promise<{ baked: BakedPackage; maps: EncodedMaps }> {
-  const result = await estimateDepth(model, photo.input);
-  const normalized = normalizeDisparity(result.raw);
+  const result = await estimator.estimate(photo.input);
+  const normalized = normalizeDisparity(result.data);
   const lowRes = { width: result.width, height: result.height, data: normalized.data };
 
   let mapMaxSize = config.depth.maxSize;
@@ -295,6 +308,7 @@ async function bakeWithSizeLimit(
     };
     const baked = await bakeFromDisparity(photo, lowRes, { min: normalized.min, max: normalized.max }, {
       config: effectiveConfig,
+      estimator,
       sourceHash,
     });
     const maps = await encodeMaps({
@@ -369,7 +383,7 @@ export async function runBake(patterns: string[], opts: BakeCommandOptions): Pro
     files,
   });
 
-  const config = await loadConfig(opts.config, { mask: opts.mask, normal: opts.normal });
+  const config = await loadConfig(opts.config, { mask: opts.mask, normal: opts.normal, boundary: opts.boundary });
   const files = await resolveInputFiles(patterns);
 
   if (files.length === 0) {
@@ -411,7 +425,7 @@ export async function runBake(patterns: string[], opts: BakeCommandOptions): Pro
   }
 
   log(`${files.length}枚を処理します(config: ${opts.config ?? "既定値"})`);
-  const model = await loadDepthModel({
+  const estimator = await loadDefaultEstimator({
     dtype: config.model.dtype,
     onProgress: createProgressReporter(Boolean(process.stdout.isTTY && !opts.quiet && !opts.json)),
   });
@@ -443,7 +457,7 @@ export async function runBake(patterns: string[], opts: BakeCommandOptions): Pro
 
     let result;
     try {
-      result = await bakeWithSizeLimit(model, prepared.photo, config, prepared.sourceHash);
+      result = await bakeWithSizeLimit(estimator, prepared.photo, config, prepared.sourceHash);
     } catch (e) {
       failed++;
       console.error(`FAIL  ${prepared.baseName}:`, (e as Error).message);

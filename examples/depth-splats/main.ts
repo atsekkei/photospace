@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { DepthbakeLoader, DepthbakeCamera, worldPositionFromMeta } from "depthbake-three";
+import { DepthbakeLoader, DepthbakeCamera, worldPositionFromMeta, startRenderLoop } from "depthbake-three";
 import type { PartialDepthbakePackage } from "depthbake-three";
 
 /**
@@ -330,9 +330,8 @@ async function main(): Promise<void> {
     camera.lookAt(0, 0, -camera.pivotZ);
     uniforms.uT.value = loopT;
     renderer.render(scene, camera);
-    requestAnimationFrame(animate);
   }
-  requestAnimationFrame(animate);
+  startRenderLoop({ element: renderer.domElement, render: animate });
 }
 
 main().catch((e) => {

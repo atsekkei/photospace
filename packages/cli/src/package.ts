@@ -129,6 +129,7 @@ function parseMetaSchema(raw: unknown): {
   depth?: { width: number; height: number };
   mask?: string;
   normal?: string;
+  boundaryResolved?: boolean;
   model?: { name: string; revision: string };
   sourceHash?: string;
 } {
@@ -178,8 +179,42 @@ function parseMetaSchema(raw: unknown): {
     }
   }
 
+  if (depthRecord?.kind !== undefined && depthRecord.kind !== "relative" && depthRecord.kind !== "metric") {
+    errors.push(`meta.depth.kind: expected relative or metric (${String(depthRecord.kind)})`);
+  }
+
+  const boundaryRecord = meta.boundary === undefined ? undefined : asRecord(meta.boundary, "meta.boundary", errors);
+  let boundaryResolved = false;
+  if (boundaryRecord) {
+    if (typeof boundaryRecord.resolved !== "boolean") errors.push("meta.boundary.resolved: boolean expected");
+    boundaryResolved = boundaryRecord.resolved === true;
+    requireNumber(boundaryRecord, "bandWidthPx", "meta.boundary", errors);
+    requireNumber(boundaryRecord, "backgroundExtendPx", "meta.boundary", errors);
+    requireString(boundaryRecord, "method", "meta.boundary", errors);
+    const alpha = asRecord(boundaryRecord.alpha, "meta.boundary.alpha", errors);
+    if (alpha) {
+      requireString(alpha, "file", "meta.boundary.alpha", errors);
+      if (alpha.channel !== "b") errors.push(`meta.boundary.alpha.channel: expected b (${String(alpha.channel)})`);
+      if (alpha.semantics !== "boundary-coverage") {
+        errors.push(`meta.boundary.alpha.semantics: expected boundary-coverage (${String(alpha.semantics)})`);
+      }
+    }
+  }
+
+  const excursionRecord = meta.safeExcursion === undefined ? undefined : asRecord(meta.safeExcursion, "meta.safeExcursion", errors);
+  if (excursionRecord) {
+    const maxTranslate = requireNumber(excursionRecord, "maxTranslate", "meta.safeExcursion", errors);
+    const maxRotateDeg = requireNumber(excursionRecord, "maxRotateDeg", "meta.safeExcursion", errors);
+    if (maxTranslate !== undefined && maxTranslate < 0) errors.push(`meta.safeExcursion.maxTranslate: expected >= 0 (${maxTranslate})`);
+    if (maxRotateDeg !== undefined && maxRotateDeg < 0) errors.push(`meta.safeExcursion.maxRotateDeg: expected >= 0 (${maxRotateDeg})`);
+  }
+
   const mask = optionalDeclaredFile(meta.mask === undefined ? undefined : asRecord(meta.mask, "meta.mask", errors), "meta.mask", errors);
   const normal = optionalDeclaredFile(meta.normal === undefined ? undefined : asRecord(meta.normal, "meta.normal", errors), "meta.normal", errors);
+  // カバレッジの置き場所が mask.png の B なので、境界確定済みなら mask は必ず同梱されている
+  if (boundaryResolved && version === 2 && !mask) {
+    errors.push("meta.mask: required when meta.boundary.resolved is true (the coverage lives in mask.png's B channel)");
+  }
 
   const modelRecord = asRecord(meta.model, "meta.model", errors);
   const modelName = modelRecord ? requireString(modelRecord, "name", "meta.model", errors) : undefined;
@@ -209,6 +244,7 @@ function parseMetaSchema(raw: unknown): {
     depth: depthWidth !== undefined && depthHeight !== undefined ? { width: depthWidth, height: depthHeight } : undefined,
     mask,
     normal,
+    boundaryResolved,
     model: modelName && modelRevision ? { name: modelName, revision: modelRevision } : undefined,
     sourceHash,
   };

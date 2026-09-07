@@ -97,7 +97,10 @@
           <legend>Extra maps</legend>
           <label><input id="mapMask" type="checkbox" value="mask"> Sky/edge mask</label>
           <label><input id="mapNormal" type="checkbox" value="normal"> Normals</label>
+          <label><input id="mapBoundary" type="checkbox" value="boundary" aria-describedby="mapBoundaryHelp"> Resolve boundaries</label>
         </fieldset>
+        <small id="mapBoundaryHelp" class="field-help">Snaps depth onto the photo contour at discontinuities and stores coverage in the mask. Implies the sky/edge mask.</small>
+        <p class="field-help" id="previewQuality"><strong>Preview quality.</strong> This page runs the lightweight model in your browser. Production assets come from <code>depthbake bake</code>, which uses the higher-quality model — output will not match exactly.</p>
         <button id="expPkg" class="button button--primary button--block" type="submit">Download package (.zip)</button>
       </form>
 

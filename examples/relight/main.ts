@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { DepthbakeLoader, quantileDisparity, worldPositionFromMeta, GLSL_SNIPPETS } from "depthbake-three";
+import { DepthbakeLoader, quantileDisparity, worldPositionFromMeta, GLSL_SNIPPETS, startRenderLoop } from "depthbake-three";
 
 /**
  * relight — 写真をカーソルで照らし直すデモ。
@@ -273,9 +273,8 @@ async function main(): Promise<void> {
     updateLightDebugHelper(debugHelper, smoothed.u, smoothed.v, uniforms.uLightColor.value);
 
     renderer.render(scene, camera);
-    requestAnimationFrame(animate);
   }
-  requestAnimationFrame(animate);
+  startRenderLoop({ element: renderer.domElement, render: animate });
 }
 
 main().catch((e) => {

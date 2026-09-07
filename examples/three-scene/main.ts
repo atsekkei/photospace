@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { DepthbakeLoader, GLSL_SNIPPETS } from "depthbake-three";
+import { DepthbakeLoader, GLSL_SNIPPETS, startRenderLoop } from "depthbake-three";
 
 /**
  * depthbake-three の DepthbakeLoader で読み込んだ1パッケージ
@@ -111,13 +111,15 @@ async function main(): Promise<void> {
     );
   });
 
+  // 時間駆動のエフェクトそのものがアニメーションなので、reduced-motionでは
+  // 時刻を止めて静止画として見せる(描画は続けるがuTは進めない)
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const start = performance.now();
-  function animate(): void {
-    uniforms.uT.value = (performance.now() - start) * 0.001;
+  function animate(nowMs: number): void {
+    if (!reducedMotion.matches) uniforms.uT.value = (nowMs - start) * 0.001;
     renderer.render(scene, camera);
-    requestAnimationFrame(animate);
   }
-  animate();
+  startRenderLoop({ element: renderer.domElement, render: animate });
 }
 
 main().catch((e) => {

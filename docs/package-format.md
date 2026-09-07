@@ -8,7 +8,7 @@ out/<name>/
 ├── photo.avif    # Optional candidate (preferred when present)
 ├── photo.webp    # Optional candidate
 ├── depth.png     # Required. Disparity (RG16 packed)
-├── mask.png      # Optional. Sky mask (R) + edge mask (G); present iff meta.mask exists
+├── mask.png      # Optional. Sky mask (R) + edge mask (G) + boundary coverage (B); present iff meta.mask exists
 ├── normal.png    # Optional. World-space normals (RGB); present iff meta.normal exists
 └── meta.json     # Required. Camera & normalization parameters + file manifest
 ```
@@ -42,12 +42,25 @@ interface DepthbakeMeta {
     space: "disparity";
     orientation: "near=1";
     normalization: { min: number; max: number };
+    kind?: "relative" | "metric"; // Absent means "relative"
+    unit?: "m";                   // Only with kind: "metric"
+  };
+  boundary?: {                    // Present iff boundary resolution ran
+    resolved: boolean;
+    bandWidthPx: number;
+    backgroundExtendPx: number;
+    method: "guided-filter";
+    alpha: { file: string; channel: "b"; semantics: "boundary-coverage" };
+  };
+  safeExcursion?: {               // Present iff boundary resolution ran
+    maxTranslate: number;         // World units, same scale as z
+    maxRotateDeg: number;         // Orbit angle around the pivot depth
   };
   mask?: { file: string };   // Present iff mask.png is bundled
   normal?: { file: string }; // Present iff normal.png is bundled
   camera: { fovDeg: number; farRange: number };
   sky: { threshold: number };
-  model: { name: string; revision: string };
+  model: { name: string; revision: string; nativeResolution?: number };
   bakedAt: string; // ISO8601
   sourceHash: string; // sha256(photoBytes + configJson), used by the CLI to skip re-baking
 }
@@ -83,8 +96,36 @@ Recovered with `d = (R*256 + G) / 65535`. The GPU's bilinear interpolation canno
 ```
 R = round(clamp01(skyMask)  * 255)  // 1 = sky
 G = round(clamp01(edgeMask) * 255)  // 1 = non-edge (approaches 0 near silhouettes)
-B = 0
+B = round(clamp01(coverage) * 255)  // 1 = resolved pixel outside the boundary band
 ```
+
+The B channel is only meaningful when `meta.boundary.resolved` is `true`; it is 0
+otherwise. It is deliberately *not* stored in the PNG's alpha channel: the runtime
+rasterises maps through a 2D canvas (`getImageData`) to recover Float32 values, and a
+canvas stores premultiplied alpha — a map with A < 255 would come back with its RG16
+depth rounded away at exactly the pixels that matter.
+
+## Boundary resolution
+
+Monocular depth cannot define a single value for a pixel that contains both foreground
+and background, so it returns a smooth middle value. Fed into displacement, those middle
+values become a sheet stretched between the two layers — the rubber-band artifact.
+
+A package with `boundary.resolved: true` has had those middle values removed. Depth
+discontinuities are detected, dilated into a band of `bandWidthPx`, an alpha is solved
+inside the band with a photo-guided edge-preserving filter, and every band pixel is then
+snapped to either the foreground or the background depth. `mask.png`'s B channel records
+how much of its assigned layer each pixel covers (1 outside the band).
+
+Because there is no intermediate depth left, a renderer can find the stretched sheet by
+comparing the depth interpolated across a triangle against the nearest texel of
+`depth.png` — that is `GLSL_SNIPPETS.boundaryCut`. Discarding those fragments removes the
+stretch and leaves a gap; the gap is not filled. `safeExcursion` declares how far the
+camera can move before that gap becomes visible, and `DepthbakeCamera` clamps to it by
+default.
+
+Packages without a `boundary` field, or with `resolved: false`, are rendered the way they
+always were.
 
 ## normal.png (optional)
 
@@ -104,5 +145,11 @@ Version 1 differs from version 2 only in which files are required; the raster en
 - No photo candidate was mandatory. Packages without `meta.photo` default to `photo.avif`; `photo.jpg` may be absent.
 
 ## Compatibility policy
+
+`depth.kind`, `boundary`, `safeExcursion`, and `model.nativeResolution` were added within
+version 2 rather than bumping the version, because every one of them is additive: a
+runtime that does not know them reads the package exactly as before. A resolved depth map
+without the cut still renders — it is an ordinary depth map whose discontinuities happen
+to be sharp.
 
 `meta.json.version` is bumped only when the format changes in a backward-incompatible way. `depthbake-runtime` reads versions 1 and 2 and throws on anything else. Note the inverse does not hold: runtimes ≤0.1.x fetch `mask.png` / `normal.png` unconditionally, so they can only read v2 packages baked with both maps enabled.

@@ -8,6 +8,7 @@ import {
   type PhotoMimeType,
   type DepthbakeConfig,
   type RasterF32,
+  type DepthEstimator,
 } from "depthbake-core";
 import { createZip } from "./zip.ts";
 
@@ -93,6 +94,8 @@ export interface ExportPackageInput {
   lowResDisparity: RasterF32;
   normalization: { min: number; max: number };
   config: DepthbakeConfig;
+  /** 推論に使った推定器。meta.model / meta.depth.kind に記録される */
+  estimator?: DepthEstimator;
 }
 
 export interface PackageExportSummary {
@@ -124,6 +127,7 @@ export async function downloadPackage(input: ExportPackageInput): Promise<Packag
     };
     baked = await bakeFromDisparity(input.photo, input.lowResDisparity, input.normalization, {
       config: effectiveConfig,
+      estimator: input.estimator,
       // 再試行時に写真バイト列のSHA-256を再計算しないよう、計算済みハッシュを渡す
       sourceHash: requestedHash,
     });

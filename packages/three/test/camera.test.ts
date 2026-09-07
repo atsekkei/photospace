@@ -122,3 +122,45 @@ test("DepthbakeCamera: depth未ロードならpivotZは理由の分かるエラ�
   const camera = new DepthbakeCamera(fakeAsset(undefined));
   assert.throws(() => camera.pivotZ, /depth/);
 });
+
+/** meta.safeExcursion を宣言したアセット */
+function excursionAsset(maxTranslate: number, maxRotateDeg: number): DepthbakeAsset {
+  const asset = fakeAsset();
+  return { ...asset, meta: { ...asset.meta, safeExcursion: { maxTranslate, maxRotateDeg } } };
+}
+
+test("setExcursion clamps to the declared safe excursion, keeping direction", () => {
+  const camera = new DepthbakeCamera(excursionAsset(0.05, 3));
+  camera.setExcursion(0.3, 0.4, 0);
+  assert.ok(Math.abs(Math.hypot(camera.position.x, camera.position.y) - 0.05) < 1e-9);
+  // 方向は保たれる (3:4)
+  assert.ok(Math.abs(camera.position.x / camera.position.y - 0.75) < 1e-9);
+});
+
+test("setExcursion leaves positions inside the safe excursion untouched", () => {
+  const camera = new DepthbakeCamera(excursionAsset(0.05, 3));
+  camera.setExcursion(0.01, -0.02);
+  assert.equal(camera.position.x, 0.01);
+  assert.equal(camera.position.y, -0.02);
+});
+
+test("packages without safeExcursion are unclamped (backward compatible)", () => {
+  const camera = new DepthbakeCamera(fakeAsset());
+  camera.setExcursion(5, 5);
+  assert.equal(camera.position.x, 5);
+  assert.equal(camera.safeExcursion.maxTranslate, Infinity);
+});
+
+test("clampExcursion:false opts out of the declared limit", () => {
+  const camera = new DepthbakeCamera(excursionAsset(0.05, 3), { clampExcursion: false });
+  camera.setExcursion(0.3, 0.4);
+  assert.equal(camera.position.x, 0.3);
+  assert.equal(camera.clampOrbitDeg(45), 45);
+});
+
+test("clampOrbitDeg clamps symmetrically", () => {
+  const camera = new DepthbakeCamera(excursionAsset(0.05, 3.2));
+  assert.equal(camera.clampOrbitDeg(10), 3.2);
+  assert.equal(camera.clampOrbitDeg(-10), -3.2);
+  assert.equal(camera.clampOrbitDeg(1), 1);
+});

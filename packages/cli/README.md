@@ -27,6 +27,7 @@ depthbake bake ./photos --out ./out
 - `--config <path>`: path to `depthbake.config.json` (defaults are used when omitted)
 - `--mask`: bundle `mask.png` (sky + edge masks); overrides `maps.mask` in the config
 - `--normal`: bundle `normal.png` (world-space normals); overrides `maps.normal` in the config
+- `--boundary`: resolve boundaries — remove the intermediate depth values at discontinuities and store the coverage in `mask.png`'s B channel; overrides `boundary.enabled` in the config. Implies `--mask`, since that is where the coverage lives
 
 > `mask.png` / `normal.png` are baked purely from depth + camera meta, so consumers can derive the same data at runtime instead — `depthbake-runtime` exports `computeSkyMask` / `computeEdgeMask` / `computeNormals`, and `GLSL_SNIPPETS.screenSpaceNormal` covers the in-shader case. Skipping the maps shrinks the package, and under a `maps.maxBytes` cap the freed budget raises the depth resolution. Bundle them only when you want to skip the runtime derivation cost.
 
@@ -42,6 +43,7 @@ The SHA-256 hash of the photo bytes + config is recorded in `meta.json` as `sour
   "depth": { "maxSize": 1024 },
   "model": { "dtype": "fp32" },
   "maps": { "maxBytes": 1500000, "pngCompressionLevel": 9, "mask": false, "normal": false },
+  "boundary": { "enabled": false, "bandWidthPx": 0, "gradientThreshold": 0.05, "backgroundExtendPx": 0 },
   "photo": {
     "maxSize": 2048,
     "formats": ["avif", "webp", "jpeg"],
@@ -62,11 +64,29 @@ The SHA-256 hash of the photo bytes + config is recorded in `meta.json` as `sour
 | `maps.maxBytes` | Maximum combined bytes for the bundled maps; `0` disables the limit. All bundled maps are rebaked at a smaller shared resolution when exceeded |
 | `maps.pngCompressionLevel` | PNG compression level for the map PNGs (0–9). Maps are always encoded as non-palette (truecolor) PNGs — palette quantization would corrupt the RG16 depth packing |
 | `maps.mask` / `maps.normal` | Bundle `mask.png` / `normal.png` (default `false`); their presence is declared in `meta.json` |
+| `boundary.enabled` | Resolve boundaries (default `false`). Writes `meta.boundary` and `meta.safeExcursion`, and forces `mask.png` to be bundled |
+| `boundary.bandWidthPx` | Half-width of the uncertain band around a discontinuity. `0` (default) derives it from the map long edge |
+| `boundary.gradientThreshold` | Per-pixel depth gradient, relative to the depth dynamic range, above which a pixel is a discontinuity candidate. Raise it if a flat wall picks up cuts |
+| `boundary.backgroundExtendPx` | How far a cut gap may open before it counts as exposed; drives `meta.safeExcursion`. `0` (default) uses `bandWidthPx` |
 | `photo.maxSize` | Long-edge pixel size of each encoded photo variant |
 | `photo.formats` | Ordered photo variants to emit: `avif`, `webp`, `jpeg`. Must include `jpeg` — `photo.jpg` is the package's mandatory final fallback |
 | `photo.*Quality` | Per-format encoding quality (0–100) |
 
 Fields may be omitted; defaults are merged per section.
+
+## measure / compare
+
+Both read a baked package and never load a model.
+
+```bash
+depthbake measure ./out/hero --json
+depthbake compare ./out/raw/hero ./out/hero --out ab.png --translate 0.02
+```
+
+- `measure <packages...>`: boundary offset (median / p95 pixel distance from each depth discontinuity to the nearest photo edge), stretch ratio, hole ratio, band pixel ratio, and package size. `--translate <units>` sets the camera displacement to measure at; it defaults to the package's declared `safeExcursion.maxTranslate`
+- `compare <packages...> --out <file>`: writes the packages side by side under one camera translation. Each panel is rendered the way it is actually drawn — plain displacement for a raw package, the geometry cut for a resolved one
+
+A large `unmatched` count in `measure` means few depth discontinuities had a photo edge within the search radius; the median is not meaningful for that run.
 
 ## Output format
 
